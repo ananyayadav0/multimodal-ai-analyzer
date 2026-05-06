@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Environment
+.env
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+
+# Logs
+*.log
+
+# Redis
+dump.rdb
+
+# Node (if frontend exists)
+node_modules/
+
+# Uploaded files
+uploads/
+
+# Build
+dist/
+build/
