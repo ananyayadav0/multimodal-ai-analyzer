@@ -1,35 +1,25 @@
 """
 Vision Agent — OCR & Computer Vision Extraction
 ================================================
-Two distinct extraction techniques, per the system design:
+Two distinct extraction techniques, both run on the local vision-language
+model (Qwen2.5-VL via Ollama — see agents/llm.py):
 
-1. OCR via TrOCR (microsoft/trocr-base-printed)
-   - Transformer-based OCR, far more accurate than Tesseract on printed documents
-   - Extracts raw text from the entire image
+1. OCR — full transcription of every piece of visible text
+   - Reads the whole document, preserving line order
    - Best for: receipts, invoices, forms (dense text)
 
-2. Computer Vision via BLIP-2 (Salesforce/blip2-opt-2.7b)
-   - Visual Question Answering — asks targeted questions against the image
-   - Image captioning — holistic natural-language description
-   - Best for: structured field extraction, product images, photos
-
-Both run concurrently (asyncio.gather) to minimise latency.
-All models are free via HuggingFace Inference API.
+2. Visual field extraction — targeted questions answered against the image
+   - All per-type questions are answered in one structured (JSON-schema) call
+   - Also produces a one-sentence caption for holistic context
+   - Best for: structured fields, product images, photos
 """
 
-import asyncio
-import base64
-import httpx
 from typing import Optional
+
+from agents.llm import json_call
 
 
 class VisionAgent:
-
-    # HuggingFace Inference API endpoints (all free, no key required)
-    HF_BASE = "https://api-inference.huggingface.co/models"
-    OCR_MODEL     = f"{HF_BASE}/microsoft/trocr-base-printed"
-    VQA_MODEL     = f"{HF_BASE}/Salesforce/blip2-opt-2.7b"
-    CAPTION_MODEL = f"{HF_BASE}/Salesforce/blip-image-captioning-large"
 
     # Per-type targeted questions for structured field extraction (VQA)
     FIELD_QUESTIONS: dict[str, list[tuple[str, str]]] = {
@@ -76,147 +66,79 @@ class VisionAgent:
     }
 
     def get_questions(self, image_type: str) -> list[tuple[str, str]]:
-        """Return the VQA question set for this document type."""
+        """Return the question set for this document type."""
         return self.FIELD_QUESTIONS.get(image_type, self.FIELD_QUESTIONS["photo"])
 
     # ── Public API ────────────────────────────────────────────────────────────
 
-    async def run_ocr(self, image_bytes: bytes) -> str:
+    OCR_SCHEMA = {
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"],
+        "additionalProperties": False,
+    }
+
+    async def run_ocr(self, image_b64: str) -> str:
         """
-        OCR extraction using TrOCR.
-
-        TrOCR (Transformer-based OCR) is trained on document images and
-        significantly outperforms classical OCR (Tesseract) on printed receipts,
-        invoices, and forms with mixed layouts.
-
-        Returns raw extracted text string.
+        Transcribe all visible text in the image, top to bottom.
+        Returns the raw text (empty string if the image has no text).
+        Raises LLMError if the model call fails.
         """
-        try:
-            async with httpx.AsyncClient(timeout=40) as client:
-                resp = await client.post(
-                    self.OCR_MODEL,
-                    content=image_bytes,
-                    headers={"Content-Type": "application/octet-stream"},
-                )
+        result = await json_call(
+            "Transcribe ALL text visible in this image exactly as printed, top to bottom, "
+            "one printed line per output line. Keep numbers, prices and dates exactly as shown. "
+            "Do not summarise, translate or add anything. If there is no text, return an empty string.",
+            self.OCR_SCHEMA,
+            image_b64=image_b64,
+            max_tokens=2048,
+        )
+        return (result.get("text") or "").strip()
 
-                if resp.status_code == 503:
-                    # Model cold-start — wait for it to load
-                    wait = resp.json().get("estimated_time", 15)
-                    await asyncio.sleep(min(wait, 20))
-                    resp = await client.post(
-                        self.OCR_MODEL,
-                        content=image_bytes,
-                        headers={"Content-Type": "application/octet-stream"},
-                    )
-
-                if resp.status_code == 200:
-                    result = resp.json()
-                    if isinstance(result, list) and result:
-                        return result[0].get("generated_text", "")
-                    if isinstance(result, dict):
-                        return result.get("generated_text", "")
-
-        except Exception as e:
-            print(f"[VisionAgent] OCR failed: {e}")
-
-        return ""
-
-    async def extract_fields(self, image_bytes: bytes, image_type: str) -> dict:
+    async def extract_fields(self, image_b64: str, image_type: str, ocr_text: str = "") -> dict:
         """
-        Computer vision structured field extraction using BLIP-2.
-
-        Runs two CV operations concurrently:
-        1. Image captioning — holistic description for LLM context
-        2. VQA — targeted question answering for each structured field
-
-        All questions run in parallel via asyncio.gather to minimise wall-clock time.
-        Example: 7 questions × ~4s each = 4s total (not 28s sequential).
+        Structured field extraction: answers every question for this document
+        type in a single schema-constrained call, plus a short caption.
+        Unknown fields come back as null rather than guessed values.
         """
         questions = self.get_questions(image_type)
 
-        # Captioning and VQA run concurrently
-        caption_task = asyncio.create_task(self._caption(image_bytes))
-        vqa_tasks = [
-            asyncio.create_task(self._vqa(image_bytes, field, question))
-            for field, question in questions
-        ]
-
-        caption = await caption_task
-        vqa_results = await asyncio.gather(*vqa_tasks, return_exceptions=True)
-
-        entities: dict[str, Optional[str]] = {}
-        for (field, _), result in zip(questions, vqa_results):
-            if isinstance(result, Exception):
-                entities[field] = None
-            else:
-                entities[field] = result
-
-        return {
-            "caption": caption,
-            "entities": entities,
-            "image_type": image_type,
-            "extraction_tools": {
-                "captioner": "Salesforce/blip-image-captioning-large",
-                "vqa": "Salesforce/blip2-opt-2.7b",
+        schema = {
+            "type": "object",
+            "properties": {
+                "caption": {"type": "string"},
+                "fields": {
+                    "type": "object",
+                    "properties": {field: {"type": ["string", "null"]} for field, _ in questions},
+                    "required": [field for field, _ in questions],
+                    "additionalProperties": False,
+                },
             },
+            "required": ["caption", "fields"],
+            "additionalProperties": False,
         }
 
-    # ── Internal helpers ──────────────────────────────────────────────────────
+        question_list = "\n".join(f"- {field}: {question}" for field, question in questions)
+        ocr_context = f"\n\nText transcribed from the image (may contain OCR errors):\n{ocr_text[:3000]}" if ocr_text else ""
 
-    async def _caption(self, image_bytes: bytes) -> str:
-        """Generate a natural-language image description via BLIP captioning."""
-        try:
-            async with httpx.AsyncClient(timeout=35) as client:
-                resp = await client.post(
-                    self.CAPTION_MODEL,
-                    content=image_bytes,
-                    headers={"Content-Type": "application/octet-stream"},
-                )
-                if resp.status_code == 200:
-                    result = resp.json()
-                    if isinstance(result, list) and result:
-                        return result[0].get("generated_text", "")
-        except Exception as e:
-            print(f"[VisionAgent] Caption failed: {e}")
-        return ""
+        result = await json_call(
+            f"This image is a {image_type}. Answer each question by looking at the image.\n"
+            f"{question_list}\n\n"
+            "Rules: answer with the value only, copied as printed (e.g. '$47.83', '2024-01-15'). "
+            "Use null when the information is not visible — never guess.\n"
+            f"Also write a one-sentence caption describing the image.{ocr_context}",
+            schema,
+            image_b64=image_b64,
+            max_tokens=1024,
+        )
 
-    async def _vqa(self, image_bytes: bytes, field: str, question: str) -> str:
-        """
-        Ask one targeted VQA question against the image using BLIP-2.
+        raw_fields = result.get("fields") or {}
+        entities: dict[str, Optional[str]] = {}
+        for field, _ in questions:
+            value = raw_fields.get(field)
+            entities[field] = str(value).strip() if value not in (None, "") else None
 
-        VQA is preferable to open-ended captioning for structured extraction:
-        - "What is the total on this receipt?" → "47.83"
-        - Captioning would give: "A paper receipt with various items listed"
-        """
-        try:
-            for _ in range(2):  # One retry for model cold-start
-                async with httpx.AsyncClient(timeout=50) as client:
-                    resp = await client.post(
-                        self.VQA_MODEL,
-                        json={
-                            "inputs": {
-                                "image": base64.b64encode(image_bytes).decode(),
-                                "question": question,
-                            }
-                        },
-                        headers={"Content-Type": "application/json"},
-                    )
-
-                    if resp.status_code == 200:
-                        result = resp.json()
-                        if isinstance(result, list) and result:
-                            return result[0].get("answer", "not detected")
-                        if isinstance(result, dict):
-                            return result.get("generated_text", "not detected")
-
-                    if resp.status_code == 503:
-                        wait = resp.json().get("estimated_time", 10)
-                        await asyncio.sleep(min(wait, 15))
-                        continue
-
-                    break
-
-        except Exception as e:
-            print(f"[VisionAgent] VQA failed for '{field}': {e}")
-
-        return "not detected"
+        return {
+            "caption": (result.get("caption") or "").strip(),
+            "entities": entities,
+            "image_type": image_type,
+        }

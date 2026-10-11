@@ -2,7 +2,7 @@ import { useState, useCallback, useRef, useEffect } from "react";
 
 /* ─────────────────────────────────────────────────────────────────────────────
    Three new features added:
-   1. LLM Chat  — ask follow-up questions about the current result using Claude API
+   1. LLM Chat  — ask follow-up questions about the current result (via backend /api/v1/chat)
    2. Re-upload  — "Re-analyze" button re-submits the same file without re-picking it
    3. History   — left sidebar shows all sessions from this browser session;
                   click any to restore its result instantly
@@ -27,11 +27,10 @@ const A_LIGHT = "#ccfbf1";
 const A_BG    = "#f0fdfa";
 
 const TOOL_META = {
-  image_classifier: { label:"Image Classifier", tech:"CLIP · zero-shot",       dot:"#64748b" },
-  ocr_extractor:    { label:"OCR Extractor",     tech:"TrOCR · transformer",    dot: ACCENT   },
-  visual_qa:        { label:"Visual Q&A",         tech:"BLIP-2 · VQA",           dot:"#0284c7" },
-  image_captioner:  { label:"Image Captioner",    tech:"BLIP · captioning",      dot:"#0369a1" },
-  llm_reasoner:     { label:"LLM Reasoning",      tech:"Mistral-7B · insights",  dot:"#b45309" },
+  image_classifier: { label:"Image Classifier", tech:"Qwen2.5-VL · zero-shot", dot:"#64748b" },
+  ocr_extractor:    { label:"OCR Extractor",     tech:"Qwen2.5-VL · OCR",       dot: ACCENT   },
+  visual_qa:        { label:"Visual Q&A",         tech:"Qwen2.5-VL · fields",    dot:"#0284c7" },
+  llm_reasoner:     { label:"LLM Reasoning",      tech:"Qwen2.5-VL · insights",  dot:"#b45309" },
   json_formatter:   { label:"JSON Formatter",     tech:"Schema v1.0",            dot:"#15803d" },
   system:           { label:"System",             tech:"",                       dot:"#dc2626" },
 };
@@ -63,6 +62,7 @@ export default function App() {
   const [historyOpen, setHistOpen]  = useState(true);
 
   // ── LLM Chat ───────────────────────────────────────────────────────────────
+  const [sessionId, setSessionId]   = useState(null);      // backend session the chat is grounded on
   const [chatMessages, setChatMsgs] = useState([]);        // [{role:"user"|"assistant", text}]
   const [chatInput, setChatInput]   = useState("");
   const [chatLoading, setChatLoad]  = useState(false);
@@ -137,6 +137,7 @@ export default function App() {
         setSteps(p => [...p, msg.step]);
       } else if (msg.type === "complete") {
         setResult(msg.result);
+        setSessionId(sid);
         setActiveStep(3);
         setPhase("done");
         es.close();
@@ -163,7 +164,7 @@ export default function App() {
 
   function resetPipeline() {
     esRef.current?.close();
-    setSteps([]); setResult(null); setError(""); setActiveStep(0);
+    setSteps([]); setResult(null); setSessionId(null); setError(""); setActiveStep(0);
     setTab("insights"); setChatMsgs([]); setChatInput("");
   }
 
@@ -174,51 +175,31 @@ export default function App() {
   }
 
   /* ── LLM Chat ─────────────────────────────────────────────────────────────
-     Calls the Anthropic /v1/messages API directly from the browser.
-     Context = the full extracted result JSON so the model can answer precisely.
+     Calls the backend /api/v1/chat endpoint, which grounds the local LLM on
+     this session's extraction result. The UI greeting is dropped server-side.
   ─────────────────────────────────────────────────────────────────────────── */
   async function sendChat() {
     const text = chatInput.trim();
-    if (!text || chatLoading) return;
+    if (!text || chatLoading || !sessionId) return;
     setChatInput("");
 
     const userMsg = { role:"user", text };
     setChatMsgs(prev => [...prev, userMsg]);
     setChatLoad(true);
 
-    // Build system context from current result
-    const ctx = result ? JSON.stringify({
-      image_type:      result.metadata?.image_type,
-      confidence:      result.metadata?.confidence,
-      structured_data: result.structured_data,
-      ocr_text:        result.ocr_text?.slice(0, 800),
-      summary:         result.llm_insights?.summary,
-      insights:        result.llm_insights?.insights,
-      validations:     result.validations,
-    }, null, 2) : "No result available yet.";
-
-    const systemPrompt = `You are an expert document analyst assistant. The user has just analyzed an image. Here is the full structured extraction result:\n\n${ctx}\n\nAnswer questions about this document concisely and precisely. If asked about values not in the data, say so clearly.`;
-
-    // Build message history for context
-    const history = chatMessages
+    const messages = [...chatMessages, userMsg]
       .filter(m => m.role === "user" || m.role === "assistant")
-      .map(m => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.text }));
-    history.push({ role: "user", content: text });
+      .map(m => ({ role: m.role, content: m.text }));
 
     try {
-      const resp = await fetch("https://api.anthropic.com/v1/messages", {
+      const resp = await fetch(`${API}/api/v1/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: "claude-sonnet-4-20250514",
-          max_tokens: 1000,
-          system: systemPrompt,
-          messages: history,
-        }),
+        body: JSON.stringify({ session_id: sessionId, messages }),
       });
       const data = await resp.json();
-      const reply = data.content?.[0]?.text || "Sorry, I couldn't generate a response.";
-      setChatMsgs(prev => [...prev, { role:"assistant", text: reply }]);
+      if (!resp.ok) throw new Error(data.detail || `Chat failed (${resp.status})`);
+      setChatMsgs(prev => [...prev, { role:"assistant", text: data.reply }]);
     } catch (e) {
       setChatMsgs(prev => [...prev, { role:"assistant", text: `Error: ${e.message}` }]);
     } finally {
@@ -234,6 +215,7 @@ export default function App() {
     setFilename(entry.filename);
     setDetected(entry.type);
     setResult(entry.result);
+    setSessionId(entry.id);
     setSteps([]);
     setToolChain([]);
     setActiveStep(3);
@@ -377,7 +359,7 @@ function Topbar() {
           <span style={s.brandSub}>OCR · Vision · LLM</span>
         </div>
         <div style={s.tagRow}>
-          {["CLIP","TrOCR","BLIP-2","Mistral-7B"].map(m => (
+          {["Qwen2.5-VL","Ollama","FastAPI","SSE"].map(m => (
             <span key={m} style={s.tag}>{m}</span>
           ))}
           <span style={{...s.tag, color:ACCENT, borderColor:A_LIGHT, background:A_BG}}>Free · No Keys</span>
@@ -433,9 +415,9 @@ function DropZone({ dragOver, onDrop, onDragOver, onDragLeave, onClick }) {
       <p style={s.dropHint}>JPEG · PNG · WEBP · BMP · up to 10 MB</p>
       <div style={s.capGrid}>
         {[
-          { icon:"◫", label:"OCR Extraction",     sub:"TrOCR reads printed text" },
-          { icon:"◎", label:"Computer Vision",    sub:"BLIP-2 extracts fields"   },
-          { icon:"◆", label:"LLM Interpretation", sub:"Mistral-7B insights"      },
+          { icon:"◫", label:"OCR Extraction",     sub:"Reads all printed text"   },
+          { icon:"◎", label:"Computer Vision",    sub:"Extracts key fields"      },
+          { icon:"◆", label:"LLM Interpretation", sub:"Validates & summarises"   },
           { icon:"◻", label:"JSON Output",        sub:"Schema v1.0 integration"  },
         ].map(c => (
           <div key={c.label} style={s.capCard}>
@@ -638,13 +620,13 @@ function ResultCard({ result, tab, setTab }) {
             )}
             {llm_insights?.image_caption && (
               <div>
-                <p style={s.sectionLabel}>Image caption · BLIP</p>
+                <p style={s.sectionLabel}>Image caption</p>
                 <p style={s.captionText}>{llm_insights.image_caption}</p>
               </div>
             )}
             {llm_insights?.insights?.length > 0 && (
               <div>
-                <p style={s.sectionLabel}>Contextual insights · Mistral-7B</p>
+                <p style={s.sectionLabel}>Contextual insights</p>
                 <div style={{display:"flex",flexDirection:"column",gap:8,marginTop:8}}>
                   {llm_insights.insights.map((ins,i) => (
                     <div key={i} style={s.insightRow}>
@@ -696,7 +678,7 @@ function ResultCard({ result, tab, setTab }) {
 
         {tab==="ocr" && (
           <div>
-            <p style={s.noteBar}>Raw text from <code>TrOCR (microsoft/trocr-base-printed)</code></p>
+            <p style={s.noteBar}>Raw text transcribed by <code>{metadata?.model_provenance?.ocr || "the vision model"}</code></p>
             {ocr_text ? <pre style={s.ocrBlock}>{ocr_text}</pre>
               : <p style={s.emptyNote}>No OCR text extracted — image may be non-textual.</p>}
           </div>
@@ -727,8 +709,8 @@ function ResultCard({ result, tab, setTab }) {
 
       <div style={s.provenanceRow}>
         <span style={s.provLabel}>Powered by</span>
-        {Object.values(metadata?.model_provenance||{}).map((v,i) => (
-          <span key={i} style={s.provChip}>{v.split("(")[0].trim()}</span>
+        {[...new Set(Object.values(metadata?.model_provenance||{}).filter(v => v !== "skipped").map(v => v.split("(")[0].trim()))].map((v,i) => (
+          <span key={i} style={s.provChip}>{v}</span>
         ))}
       </div>
     </div>
@@ -737,7 +719,7 @@ function ResultCard({ result, tab, setTab }) {
 
 /* ═══════════════════════════════════════════════════════════════ CHAT CARD ══
    LLM chat grounded on the current extraction result.
-   Uses Anthropic /v1/messages API with the full result JSON as system context.
+   Uses the backend /api/v1/chat endpoint (local LLM, result JSON as context).
 ═══════════════════════════════════════════════════════════════════════════ */
 function ChatCard({ messages, input, loading, onInput, onSend, chatEndRef }) {
   function handleKey(e) {
@@ -758,7 +740,7 @@ function ChatCard({ messages, input, loading, onInput, onSend, chatEndRef }) {
     <div style={s.card}>
       <div style={s.cardHeader}>
         <span style={s.cardHeaderLabel}>Ask about this document</span>
-        <span style={s.cardHeaderRight}>Claude · grounded on extraction result</span>
+        <span style={s.cardHeaderRight}>Local LLM · grounded on extraction result</span>
       </div>
 
       {/* Message list */}
@@ -833,11 +815,11 @@ function FooterArch() {
   const nodes = [
     {label:"React UI",   sub:"SSE stream"   },
     {label:"FastAPI",    sub:"REST / async"  },
-    {label:"Coordinator",sub:"CLIP routing" },
-    {label:"TrOCR",      sub:"OCR"          },
-    {label:"BLIP-2",     sub:"Vision QA"    },
+    {label:"Coordinator",sub:"Type routing" },
+    {label:"OCR",        sub:"Transcription"},
+    {label:"Vision QA",  sub:"Field extract"},
     {label:"Redis",      sub:"State cache"  },
-    {label:"Mistral-7B", sub:"LLM reason"   },
+    {label:"Qwen2.5-VL", sub:"Ollama local" },
     {label:"JSON",       sub:"schema v1.0"  },
   ];
   return (

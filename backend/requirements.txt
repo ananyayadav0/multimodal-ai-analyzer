@@ -1,4 +1,5 @@
 # Backend dependencies — all free, no paid API keys needed
+# Models run locally via Ollama (https://ollama.com): `ollama pull qwen2.5vl:7b`
 # WHY these specific packages?
 
 # FastAPI: async web framework with automatic OpenAPI docs
@@ -7,7 +8,7 @@ fastapi==0.115.0
 # Uvicorn: ASGI server that runs FastAPI's async event loop
 uvicorn[standard]==0.30.6
 
-# httpx: async HTTP client for calling HuggingFace APIs
+# httpx: async HTTP client for calling the local Ollama API
 # WHY httpx over requests? requests is synchronous — would block the event loop
 httpx==0.27.2
 
@@ -17,7 +18,7 @@ redis[asyncio]==5.0.8
 # Python multipart — required for FastAPI file uploads
 python-multipart==0.0.9
 
-# Pillow — image preprocessing before sending to HuggingFace
+# Pillow — image preprocessing (format conversion, downsizing) before inference
 Pillow==10.4.0
 
 # LangChain (optional — for AgentExecutor pattern in coordinator)

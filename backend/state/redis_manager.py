@@ -16,14 +16,29 @@ free-tier deployments, and Docker setups where Redis isn't provisioned.
 """
 
 import json
+import time
 from typing import Optional
 
 
 class _InMemory:
-    """Same interface as the Redis async client. Used as fallback."""
+    """Same interface as the Redis async client (including TTL). Used as fallback."""
     def __init__(self): self._s = {}
-    async def get(self, k):        return self._s.get(k)
-    async def set(self, k, v, ex=None): self._s[k] = v; return True
+
+    async def get(self, k):
+        item = self._s.get(k)
+        if item and item[1] is not None and item[1] < time.time():
+            self._s.pop(k, None)
+            return None
+        return item[0] if item else None
+
+    async def set(self, k, v, ex=None):
+        now = time.time()
+        # Drop expired sessions so uploaded images don't accumulate in memory
+        for key in [key for key, (_, exp) in self._s.items() if exp is not None and exp < now]:
+            self._s.pop(key, None)
+        self._s[k] = (v, now + ex if ex else None)
+        return True
+
     async def delete(self, k):     self._s.pop(k, None)
     async def ping(self):          return True
 

@@ -6,15 +6,16 @@ REST API surface:
   POST /api/v1/process       → trigger OCR + CV + LLM pipeline in background
   GET  /api/v1/infer/{id}    → real-time Server-Sent Events inference stream
   GET  /api/v1/result/{id}   → fetch final structured JSON output
+  POST /api/v1/chat          → follow-up Q&A grounded on a session's result
   GET  /api/v1/tools         → list available tools in the workflow
   GET  /health               → service health + model dependency status
 
-Pipeline flow:
+Pipeline flow (every model step runs on a local Ollama vision-language model):
   Image Upload
-    → image_classifier  (CLIP — zero-shot document type detection)
-    → ocr_extractor     (TrOCR — raw text from image regions)
-    → visual_qa         (BLIP-2 — targeted structured field extraction)
-    → llm_reasoner      (Mistral-7B — validation, enrichment, insights)
+    → image_classifier  (zero-shot document type detection)
+    → ocr_extractor     (full text transcription — skipped for photos)
+    → visual_qa         (targeted structured field extraction + caption)
+    → llm_reasoner      (validation, enrichment, insights)
     → json_formatter    (schema-validated JSON for downstream apps)
 """
 
@@ -25,14 +26,15 @@ from pydantic import BaseModel
 import asyncio
 import json
 import uuid
-import base64
 import time
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator, Literal, Optional
 
 from agents.coordinator import CoordinatorAgent
 from agents.vision_agent import VisionAgent
 from agents.reasoning_agent import ReasoningAgent
 from agents.report_agent import ReportAgent
+from agents import llm
+from agents.llm import LLMError
 from state.redis_manager import RedisStateManager
 
 # ── App ───────────────────────────────────────────────────────────────────────
@@ -69,7 +71,15 @@ class UploadResponse(BaseModel):
 
 class ProcessRequest(BaseModel):
     session_id: str
-    options: Optional[dict] = {}
+    options: Optional[dict] = None
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+class ChatRequest(BaseModel):
+    session_id: str
+    messages: list[ChatMessage]
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -78,15 +88,15 @@ class ProcessRequest(BaseModel):
 async def health_check():
     """Service liveness + dependency status."""
     redis_ok = await state_manager.ping()
+    ollama = await llm.status()
     return {
-        "status": "healthy",
+        "status": "healthy" if ollama["reachable"] and ollama["model_installed"] else "degraded",
         "version": "1.0.0",
-        "models": {
-            "classifier":   "openai/clip-vit-base-patch32 (HuggingFace free)",
-            "ocr":          "microsoft/trocr-base-printed (HuggingFace free)",
-            "vision_qa":    "Salesforce/blip2-opt-2.7b (HuggingFace free)",
-            "captioner":    "Salesforce/blip-image-captioning-large (HuggingFace free)",
-            "llm":          "mistralai/Mistral-7B-Instruct-v0.3 (HuggingFace free)",
+        "llm": {
+            "provider": "ollama (local, free)",
+            "url": llm.base_url(),
+            "model": llm.model_name(),
+            **ollama,
         },
         "state_backend": "redis" if redis_ok else "in-memory fallback",
         "timestamp": time.time(),
@@ -101,42 +111,36 @@ async def list_tools():
     The coordinator agent dynamically selects which tools to invoke based on
     the image type — this endpoint exposes that registry for transparency.
     """
+    model = f"{llm.model_name()} (Ollama, local)"
     return {
         "tools": [
             {
                 "id": "image_classifier",
                 "description": "Zero-shot image classification. Detects document type: receipt, invoice, product, document, or photo.",
-                "model": "openai/clip-vit-base-patch32",
+                "model": model,
                 "trigger": "Always — first step in every run",
                 "output": "document_type, confidence, signals",
             },
             {
                 "id": "ocr_extractor",
-                "description": "Transformer OCR. Extracts raw printed text from image regions using TrOCR.",
-                "model": "microsoft/trocr-base-printed",
-                "trigger": "text-heavy documents (receipts, invoices, forms)",
+                "description": "Full transcription of all visible printed text, preserving line order.",
+                "model": model,
+                "trigger": "Text-bearing images (receipts, invoices, products, documents) — skipped for photos",
                 "output": "raw_text (string)",
             },
             {
                 "id": "visual_qa",
-                "description": "Visual Question Answering. Asks targeted field-extraction questions against the image. More precise than open-ended captioning for structured data extraction.",
-                "model": "Salesforce/blip2-opt-2.7b",
-                "trigger": "When structured field extraction is needed",
-                "output": "entities dict (field → value)",
-            },
-            {
-                "id": "image_captioner",
-                "description": "Generates a natural-language image description to give the LLM holistic context.",
-                "model": "Salesforce/blip-image-captioning-large",
-                "trigger": "Always — runs alongside VQA",
-                "output": "caption (string)",
+                "description": "Answers targeted field-extraction questions against the image in one schema-constrained call, plus a one-sentence caption.",
+                "model": model,
+                "trigger": "Always — structured field extraction",
+                "output": "entities dict (field → value), caption",
             },
             {
                 "id": "llm_reasoner",
-                "description": "LLM-powered validation, enrichment, and insight generation. Normalises formats, infers missing fields, generates contextual summaries.",
-                "model": "mistralai/Mistral-7B-Instruct-v0.3",
+                "description": "Rule-based validation plus LLM enrichment and insight generation. Normalises formats, infers missing fields, corrects misreads, writes a summary.",
+                "model": model,
                 "trigger": "After OCR + VQA — interprets and enriches raw extraction",
-                "output": "normalized_entities, validations, enrichments, llm_insights",
+                "output": "enriched_entities, validations, enrichments, llm_insights",
             },
             {
                 "id": "json_formatter",
@@ -154,8 +158,8 @@ async def upload_image(file: UploadFile = File(...)):
     """
     **Step 1 — Ingest image and detect document type.**
 
-    Validates the upload, runs zero-shot classification (CLIP) to detect
-    document type, and creates a processing session.
+    Validates the upload, runs zero-shot classification (local vision LLM) to
+    detect document type, and creates a processing session.
 
     Returns a `session_id` — pass it to `POST /api/v1/process` to start extraction.
 
@@ -170,8 +174,12 @@ async def upload_image(file: UploadFile = File(...)):
 
     session_id = str(uuid.uuid4())
 
-    coordinator = CoordinatorAgent()
-    classification = await coordinator.classify_image(image_bytes, file.filename or "upload")
+    try:
+        image_b64 = llm.prepare_image(image_bytes)
+        coordinator = CoordinatorAgent()
+        classification = await coordinator.classify_image(image_b64, file.filename or "upload")
+    except LLMError as exc:
+        raise HTTPException(502, f"Classification failed: {exc}")
     detected_type = classification["type"]
 
     await state_manager.set_state(session_id, {
@@ -179,7 +187,7 @@ async def upload_image(file: UploadFile = File(...)):
         "filename": file.filename,
         "content_type": file.content_type,
         "file_size": len(image_bytes),
-        "image_b64": base64.b64encode(image_bytes).decode(),
+        "image_b64": image_b64,   # normalised, downsized PNG used by every model step
         "detected_type": detected_type,
         "classification_meta": classification,
         "pipeline_steps": [],
@@ -207,9 +215,9 @@ async def process_image(req: ProcessRequest, background_tasks: BackgroundTasks):
     **Step 2 — Launch tool-augmented extraction pipeline.**
 
     Triggers the full pipeline asynchronously:
-    1. OCR (TrOCR) — raw text extraction from image regions
-    2. VQA (BLIP-2) — structured field extraction via targeted questions
-    3. LLM (Mistral-7B) — validation, enrichment, contextual insights
+    1. OCR — full text transcription (skipped for photos)
+    2. VQA — structured field extraction via targeted questions
+    3. LLM — validation, enrichment, contextual insights
     4. JSON formatter — schema-validated output
 
     Returns immediately. Stream live progress via `GET /api/v1/infer/{session_id}`.
@@ -218,18 +226,18 @@ async def process_image(req: ProcessRequest, background_tasks: BackgroundTasks):
     session = await state_manager.get_state(req.session_id)
     if not session:
         raise HTTPException(404, "Session not found. Upload an image first via POST /api/v1/upload.")
-    if session["status"] == "running":
+    if session["status"] in ("queued", "running"):
         raise HTTPException(409, "Pipeline already running for this session.")
     if session["status"] == "complete":
         raise HTTPException(409, "Pipeline already completed. Fetch result via GET /api/v1/result/{session_id}.")
 
-    await state_manager.update_state(req.session_id, {"status": "queued", "pipeline_steps": []})
+    await state_manager.update_state(req.session_id, {"status": "queued", "pipeline_steps": [], "error": None})
     background_tasks.add_task(run_pipeline, req.session_id)
 
     return {
         "session_id": req.session_id,
         "status": "queued",
-        "pipeline": ["image_classifier", "ocr_extractor", "visual_qa", "llm_reasoner", "json_formatter"],
+        "pipeline": session["classification_meta"]["tool_chain"],
         "stream_url": f"GET /api/v1/infer/{req.session_id}",
         "result_url": f"GET /api/v1/result/{req.session_id}",
     }
@@ -250,7 +258,7 @@ async def realtime_inference_stream(session_id: str):
     """
     async def stream() -> AsyncGenerator[str, None]:
         last = 0
-        deadline = time.time() + 180
+        deadline = time.time() + 900   # local inference is slow; the pipeline itself fails fast on errors
 
         while time.time() < deadline:
             session = await state_manager.get_state(session_id)
@@ -316,15 +324,64 @@ async def delete_session(session_id: str):
     return {"deleted": True, "session_id": session_id}
 
 
+# ── Chat ──────────────────────────────────────────────────────────────────────
+
+@app.post("/api/v1/chat", tags=["Inference"])
+async def chat(req: ChatRequest):
+    """
+    **Follow-up Q&A grounded on a completed extraction result.**
+
+    Send the conversation so far (oldest first). Leading assistant messages
+    (e.g. a UI greeting) are dropped so the conversation starts with the user.
+    """
+    session = await state_manager.get_state(req.session_id)
+    if not session:
+        raise HTTPException(404, "Session not found or expired. Re-analyze the image.")
+    result = session.get("structured_output")
+    if not result:
+        raise HTTPException(409, "Analysis is not complete yet.")
+
+    messages = [m.model_dump() for m in req.messages]
+    while messages and messages[0]["role"] != "user":
+        messages.pop(0)
+    if not messages or messages[-1]["role"] != "user":
+        raise HTTPException(400, "The last message must be from the user.")
+
+    context = json.dumps({
+        "image_type":      result["metadata"].get("image_type"),
+        "confidence":      result["metadata"].get("confidence"),
+        "structured_data": result.get("structured_data"),
+        "ocr_text":        (result.get("ocr_text") or "")[:3000],
+        "summary":         result["llm_insights"].get("summary"),
+        "insights":        result["llm_insights"].get("insights"),
+        "validations":     result.get("validations"),
+    }, indent=2)
+    system = (
+        "You are an expert document analyst assistant. The user has just analyzed an image. "
+        f"Here is the full structured extraction result:\n\n{context}\n\n"
+        "Answer questions about this document concisely and precisely. "
+        "If asked about values not in the data, say so clearly."
+    )
+
+    try:
+        reply = await llm.chat_call(system, messages[-20:])
+    except LLMError as exc:
+        raise HTTPException(502, str(exc))
+    return {"reply": reply.strip() or "Sorry, I couldn't generate a response."}
+
+
 # ── Pipeline Orchestrator ─────────────────────────────────────────────────────
 
 async def run_pipeline(session_id: str):
     """
-    Tool-augmented workflow: dynamically sequences tools based on image type.
-    Each tool result is persisted to Redis so the SSE stream can emit it immediately.
+    Tool-augmented workflow: runs the tool chain chosen by the coordinator.
+    Each tool result is persisted to state so the SSE stream can emit it immediately.
+    Any model failure stops the pipeline with a visible error.
     """
     async def log_step(tool: str, status: str, message: str, preview: dict = None):
         session = await state_manager.get_state(session_id)
+        if session is None:
+            return
         session["pipeline_steps"].append({
             "tool": tool,
             "status": status,
@@ -334,35 +391,41 @@ async def run_pipeline(session_id: str):
         })
         await state_manager.set_state(session_id, session)
 
+    model = llm.model_name()
     try:
         session = await state_manager.get_state(session_id)
         await state_manager.update_state(session_id, {"status": "running"})
 
-        image_bytes = base64.b64decode(session["image_b64"])
+        image_b64 = session["image_b64"]
         filename = session["filename"] or "upload"
         image_type = session["detected_type"]
+        classification = session["classification_meta"]
+        tool_chain = classification["tool_chain"]
 
         # Tool 1: Image Classifier — already ran at upload, log result
         await log_step("image_classifier", "done",
-            f"Document type: '{image_type}' (confidence: {session['classification_meta'].get('confidence', 'medium')})",
-            {"image_type": image_type})
+            f"Document type: '{image_type}' (confidence: {classification.get('confidence', 'medium')})",
+            {"image_type": image_type, "reason": classification.get("reason", "")[:80]})
 
-        # Tool 2: OCR Extractor
-        await log_step("ocr_extractor", "running", "Extracting raw text via TrOCR (microsoft/trocr-base-printed)...")
         vision = VisionAgent()
-        ocr_text = await vision.run_ocr(image_bytes)
-        await state_manager.update_state(session_id, {"ocr_text": ocr_text})
-        await log_step("ocr_extractor", "done",
-            f"OCR extracted {len(ocr_text.split())} words",
-            {"word_count": len(ocr_text.split()), "preview": ocr_text[:100]})
+
+        # Tool 2: OCR Extractor (skipped for photos)
+        ocr_text = ""
+        if "ocr_extractor" in tool_chain:
+            await log_step("ocr_extractor", "running", f"Transcribing visible text via {model}...")
+            ocr_text = await vision.run_ocr(image_b64)
+            await state_manager.update_state(session_id, {"ocr_text": ocr_text})
+            await log_step("ocr_extractor", "done",
+                f"OCR extracted {len(ocr_text.split())} words",
+                {"word_count": len(ocr_text.split()), "preview": ocr_text[:100]})
 
         # Tool 3: Visual QA
         q_count = len(vision.get_questions(image_type))
         await log_step("visual_qa", "running",
-            f"Running {q_count} targeted VQA queries via BLIP-2 (Salesforce/blip2-opt-2.7b)...")
-        extraction = await vision.extract_fields(image_bytes, image_type)
+            f"Answering {q_count} targeted field questions via {model}...")
+        extraction = await vision.extract_fields(image_b64, image_type, ocr_text)
         entities = extraction.get("entities", {})
-        found = sum(1 for v in entities.values() if v and v not in ("not detected", "not found"))
+        found = sum(1 for v in entities.values() if v is not None)
         await state_manager.update_state(session_id, {"vision_output": extraction})
         await log_step("visual_qa", "done",
             f"Extracted {found}/{len(entities)} fields from image",
@@ -370,7 +433,7 @@ async def run_pipeline(session_id: str):
 
         # Tool 4: LLM Reasoner
         await log_step("llm_reasoner", "running",
-            "Mistral-7B validating data, filling gaps, generating contextual insights...")
+            f"{model} validating data, filling gaps, generating contextual insights...")
         current = await state_manager.get_state(session_id)
         reasoning = ReasoningAgent()
         reasoning_result = await reasoning.validate_and_enrich(extraction, image_type, current)
@@ -408,8 +471,9 @@ async def run_pipeline(session_id: str):
     except Exception as exc:
         import traceback
         print(traceback.format_exc())
-        await state_manager.update_state(session_id, {"status": "error", "error": str(exc)})
-        await log_step("system", "error", f"Pipeline failed: {exc}")
+        message = str(exc) if isinstance(exc, LLMError) else f"{type(exc).__name__}: {exc}"
+        await log_step("system", "error", f"Pipeline failed: {message}")
+        await state_manager.update_state(session_id, {"status": "error", "error": message})
 
 
 if __name__ == "__main__":

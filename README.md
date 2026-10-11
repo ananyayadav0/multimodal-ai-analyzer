@@ -7,34 +7,33 @@ A production-grade multimodal AI system built around five core capabilities:
 ## System Capabilities
 
 **1 · OCR + Computer Vision Extraction**
-Extracts structured data from images using two complementary techniques:
-- **TrOCR** (`microsoft/trocr-base-printed`) — transformer-based OCR, trained specifically on printed documents; significantly more accurate than Tesseract on receipts, invoices, and forms
-- **BLIP-2** (`Salesforce/blip2-opt-2.7b`) — Visual Question Answering; asks targeted field-extraction questions directly against the image (e.g. "What is the total on this receipt?" → `47.83`)
-- **BLIP** (`Salesforce/blip-image-captioning-large`) — holistic image captioning for LLM context
+Extracts structured data from images using two complementary techniques, both run on a local vision-language model (**Qwen2.5-VL 7B** via [Ollama](https://ollama.com)):
+- **OCR** — full transcription of every line of printed text (receipts, invoices, forms)
+- **Visual field extraction** — targeted questions answered against the image (e.g. "What is the total on this receipt?" → `$47.83`) in one JSON-schema-constrained call, plus a one-sentence caption for context
 
-Both OCR and VQA run **concurrently** (`asyncio.gather`) — 7 questions at 4s each = ~4s total, not 28s.
+The OCR text is passed into field extraction, so the model can cross-check what it reads. Unknown fields come back as `null`; the model is told not to guess.
 
 ---
 
 **2 · LLM Interpretation → Contextual Insights & Summaries**
-`Mistral-7B-Instruct-v0.3` (free via HuggingFace) receives all raw extraction output and:
-- **Normalises** ambiguous values (`"Jan 15 2024"` → `"2024-01-15"`, `"$1,234.56"` → `1234.56`)
+Deterministic rules run first, then the LLM reasons over the result:
+- **Normalises** ambiguous values (`"Jan 15 2024"` → `"2024-01-15"`, `"$1,234.56"` → `1234.56`, `"12,50 €"` → `12.5`)
 - **Validates** mathematical consistency (subtotal + tax = total), date formats, required field presence
-- **Enriches** missing fields by inference (`tax = total − subtotal`)
+- **Enriches** missing fields by inference (`tax = total − subtotal`) and corrects values that contradict the OCR text
 - **Generates** 2–3 contextual business insights per document
 - **Summarises** the document in one executive sentence
 
-Chain-of-thought prompting (`[INST]...[/INST]`) is used for reliable structured reasoning.
+All LLM output is constrained to a JSON schema, so parsing is deterministic. Enrichments are applied to the final `structured_data`, and validations are re-run on the enriched values.
 
 ---
 
 **3 · Tool-Augmented Workflow — Dynamic Tool Selection**
-A `CoordinatorAgent` uses **CLIP** (`openai/clip-vit-base-patch32`) for zero-shot image classification, then selects the appropriate tool chain:
+A `CoordinatorAgent` uses the vision model for zero-shot image classification (with a filename hint as a secondary signal), then selects the appropriate tool chain:
 
 | Image Type | Tool Chain Selected |
 |---|---|
-| receipt, invoice, document | `image_classifier → ocr_extractor → visual_qa → llm_reasoner → json_formatter` |
-| product, photo | `image_classifier → image_captioner → visual_qa → llm_reasoner → json_formatter` |
+| receipt, invoice, product, document | `image_classifier → ocr_extractor → visual_qa → llm_reasoner → json_formatter` |
+| photo | `image_classifier → visual_qa → llm_reasoner → json_formatter` (OCR skipped) |
 
 Each tool has a declared `trigger`, `model`, and `output` schema — inspectable via `GET /api/v1/tools`.
 
@@ -43,12 +42,13 @@ Each tool has a declared `trigger`, `model`, and `output` schema — inspectable
 **4 · REST APIs — Upload, Processing, Real-time Inference**
 
 ```
-POST /api/v1/upload         Ingest image, run CLIP classification → session_id
+POST /api/v1/upload         Ingest image, run zero-shot classification → session_id
 POST /api/v1/process        Launch tool pipeline in background → stream_url + result_url
 GET  /api/v1/infer/{id}     Real-time SSE stream — tool-by-tool progress
 GET  /api/v1/result/{id}    Fetch final validated JSON output
+POST /api/v1/chat           Follow-up Q&A grounded on a session's result
 GET  /api/v1/tools          List all registered tools + models + triggers
-GET  /health                Service status + model dependency check
+GET  /health                Service status + Ollama / model availability check
 DELETE /api/v1/session/{id} Clean up session state
 ```
 
@@ -73,9 +73,9 @@ All output conforms to a versioned schema (`schema_version: "1.0"`):
   "structured_data": {
     "merchant_name": "Starbucks Coffee",
     "transaction_date": "2024-01-15",
-    "subtotal": 8.50,
-    "tax": 0.77,
-    "total": 9.27,
+    "subtotal": "$8.50",
+    "tax": "$0.77",
+    "total": "$9.27",
     "payment_method": "credit card"
   },
   "ocr_text": "STARBUCKS...",
@@ -93,26 +93,33 @@ All output conforms to a versioned schema (`schema_version: "1.0"`):
 
 ---
 
-## Free Models (No API Keys Required)
+## Free Local Model (No API Keys Required)
 
-| Model | Provider | Role |
+| Model | Runtime | Role |
 |---|---|---|
-| `openai/clip-vit-base-patch32` | HuggingFace | Zero-shot image classification / tool routing |
-| `microsoft/trocr-base-printed` | HuggingFace | Transformer OCR |
-| `Salesforce/blip2-opt-2.7b` | HuggingFace | Visual Question Answering |
-| `Salesforce/blip-image-captioning-large` | HuggingFace | Image captioning |
-| `mistralai/Mistral-7B-Instruct-v0.3` | HuggingFace | LLM reasoning, enrichment, insights |
+| `qwen2.5vl:7b` (Qwen2.5-VL 7B Instruct) | Ollama, local | Classification, OCR, field extraction, reasoning, chat |
 
-> HuggingFace free tier: ~1000 requests/day. Add `Authorization: Bearer hf_xxx` header for higher limits (still free with a HuggingFace account).
+Everything runs on your machine: no API key, no usage limits, works offline, and images never leave the computer. A 7B model needs ~6 GB of disk and runs well on Apple Silicon with 16 GB RAM. Expect roughly 20–60 s per analysis.
+
+Configure with environment variables (optional): `OLLAMA_URL` (default `http://localhost:11434`) and `OLLAMA_MODEL` (default `qwen2.5vl:7b`). Any Ollama vision model works, e.g. `llama3.2-vision`, `gemma3`.
 
 ---
 
 ## Setup
 
-### Backend (Python 3.10+)
+### 1. Local model
+
+```bash
+brew install ollama
+ollama serve              # leave running
+ollama pull qwen2.5vl:7b  # one-time ~6 GB download
+```
+
+### 2. Backend (Python 3.10+)
 
 ```bash
 cd backend
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 python main.py
@@ -120,7 +127,9 @@ python main.py
 # Docs: http://localhost:8000/docs
 ```
 
-### Frontend (Node 18+)
+Redis is optional — without it, session state is kept in memory (sessions expire after 1 hour).
+
+### 3. Frontend (Node 18+)
 
 ```bash
 cd frontend
@@ -138,9 +147,10 @@ backend/
 ├── main.py                 REST API endpoints + SSE streaming + pipeline orchestration
 ├── requirements.txt        5 dependencies (fastapi, uvicorn, httpx, redis, Pillow)
 ├── agents/
-│   ├── coordinator.py      CLIP zero-shot classification + dynamic tool chain selection
-│   ├── vision_agent.py     TrOCR (OCR) + BLIP-2 (VQA) + BLIP (captioning)
-│   ├── reasoning_agent.py  Mistral-7B: normalisation, validation, enrichment, insights
+│   ├── llm.py              Ollama client: image prep, schema-constrained JSON calls, chat
+│   ├── coordinator.py      Zero-shot classification + dynamic tool chain selection
+│   ├── vision_agent.py     OCR transcription + structured field extraction + caption
+│   ├── reasoning_agent.py  Normalisation, validation, enrichment, insights
 │   └── report_agent.py     Schema v1.0 JSON assembly + type-specific structured_data
 └── state/
     └── redis_manager.py    Redis session state (in-memory fallback included)
@@ -149,11 +159,10 @@ frontend/
 └── src/
     └── App.jsx             Drag-drop upload · REST step breadcrumb · SSE pipeline display
                             LLM Insights tab · Structured Data tab · OCR tab · JSON tab
+                            Chat panel (via /api/v1/chat) · session history
 ```
 
 ---
-
-## Extending
 
 ## Example Workflow
 
@@ -168,18 +177,14 @@ frontend/
 
 ## Current Improvements In Progress
 
-- Multi-signal image classification (OCR + CLIP + heuristics)
 - Better retry and fallback mechanisms
 - Queue-based scalable architecture
-- Reduced dependency on hosted APIs
-- Improved privacy and secure model hosting
 - Partial-result recovery on pipeline failure
 
 ---
 
 ## Future Scope
 
-- Self-hosted inference for sensitive data
 - Batch processing
 - Multi-document workflows
 - Human-in-the-loop review system

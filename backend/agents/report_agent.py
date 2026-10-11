@@ -12,8 +12,10 @@ The JSON structure is designed for direct integration with:
 - Audit trails (provenance — which model produced which field)
 """
 
-from datetime import datetime
-from typing import Any, Optional
+from datetime import datetime, timezone
+from typing import Any
+
+from agents.llm import model_name
 
 
 class ReportAgent:
@@ -35,13 +37,13 @@ class ReportAgent:
           "schema_version": "1.0",
           "metadata":       { session info, model provenance, confidence },
           "structured_data":{ type-specific key-value extraction },
-          "ocr_text":        raw text from TrOCR,
+          "ocr_text":        raw transcribed text,
           "llm_insights":   { summary, insights list, enrichments },
           "validations":    [ data quality checks ],
           "raw_entities":   { unformatted values before normalisation }
         }
         """
-        normalised    = reasoning_output.get("normalised_entities", {})
+        enriched      = reasoning_output.get("enriched_entities", {})
         enrichments   = reasoning_output.get("enrichments", [])
         validations   = reasoning_output.get("validations", [])
         insights      = reasoning_output.get("llm_insights", [])
@@ -50,13 +52,9 @@ class ReportAgent:
         caption       = vision_output.get("caption", "")
         raw_entities  = vision_output.get("entities", {})
 
-        # Merge LLM-inferred fields into normalised for display
-        merged = dict(normalised)
-        for e in enrichments:
-            if e.get("type") == "inferred" and e.get("field") not in merged:
-                merged[e["field"]] = e["value"]
-
-        structured_data = self._build_structured_data(image_type, merged)
+        # Enrichments were already applied by the ReasoningAgent
+        structured_data = self._build_structured_data(image_type, enriched)
+        model = model_name()
 
         return {
             "schema_version": "1.0",
@@ -64,14 +62,14 @@ class ReportAgent:
                 "session_id":     session_id,
                 "filename":       filename,
                 "image_type":     image_type,
-                "analyzed_at":    datetime.utcnow().isoformat() + "Z",
+                "analyzed_at":    datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "confidence":     confidence,
                 "model_provenance": {
-                    "image_classifier": "openai/clip-vit-base-patch32 (HuggingFace free)",
-                    "ocr":              "microsoft/trocr-base-printed (HuggingFace free)",
-                    "visual_qa":        "Salesforce/blip2-opt-2.7b (HuggingFace free)",
-                    "captioner":        "Salesforce/blip-image-captioning-large (HuggingFace free)",
-                    "llm_reasoning":    "mistralai/Mistral-7B-Instruct-v0.3 (HuggingFace free)",
+                    "image_classifier": f"{model} (Ollama, local)",
+                    "ocr":              f"{model} (Ollama, local)" if ocr_text else "skipped",
+                    "visual_qa":        f"{model} (Ollama, local)",
+                    "llm_reasoning":    f"{model} (Ollama, local)",
+                    "json_formatter":   "Rule-based template engine (internal)",
                 },
             },
             "structured_data": structured_data,

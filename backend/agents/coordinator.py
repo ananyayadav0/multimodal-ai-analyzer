@@ -5,144 +5,87 @@ Detects document type from the uploaded image and decides which tools
 the pipeline should invoke and in what configuration.
 
 This is the "tool-augmented workflow" layer:
-- receipt/invoice/document → OCR-heavy path (TrOCR dominant, VQA for amounts)
-- product/photo            → CV-heavy path (BLIP-2 captioning dominant)
+- receipt/invoice/document → OCR-heavy path (text transcription dominant)
+- product/photo            → CV-heavy path (visual description dominant)
 
 All paths feed into LLM reasoning and JSON formatting.
 """
 
-import asyncio
-import base64
+from agents.llm import json_call, model_name
 
 
 class CoordinatorAgent:
     """
     Routing logic: image type → tool configuration.
 
-    Uses CLIP (free via HuggingFace) for zero-shot classification.
-    Falls back to filename heuristics if the API is unavailable.
+    Uses the local vision-language model for zero-shot classification,
+    combined with a filename hint as a secondary signal.
     """
 
-    # Maps CLIP candidate labels → internal type tokens
-    CLIP_LABELS = {
-        "a receipt from a store or restaurant": "receipt",
-        "an invoice or bill for services":      "invoice",
-        "a product photo or advertisement":     "product",
-        "a business document or form":          "document",
-        "a photograph of a person or place":    "photo",
+    TYPES = {
+        "receipt":  "a receipt from a store or restaurant",
+        "invoice":  "an invoice or bill for services",
+        "product":  "a product photo or advertisement",
+        "document": "a business document, letter or form",
+        "photo":    "any other photograph (people, places, scenes)",
     }
 
-    CLIP_URL = "https://api-inference.huggingface.co/models/openai/clip-vit-base-patch32"
+    SCHEMA = {
+        "type": "object",
+        "properties": {
+            "type":       {"type": "string", "enum": list(TYPES)},
+            "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+            "reason":     {"type": "string"},
+        },
+        "required": ["type", "confidence", "reason"],
+        "additionalProperties": False,
+    }
 
-    async def classify_image(self, image_bytes: bytes, filename: str) -> dict:
+    async def classify_image(self, image_b64: str, filename: str) -> dict:
         """
-        Classify the image type using CLIP zero-shot classification.
+        Classify the image type.
 
-        Strategy:
+        Signals:
         1. Filename heuristic (instant, free)
-        2. CLIP API (accurate, free, may cold-start)
-        Merge both signals for final decision.
+        2. Vision-language model zero-shot classification (authoritative)
+        Raises LLMError if the model call fails.
         """
-        # Fast filename hint
         filename_type = None
         for token in ("receipt", "invoice", "product", "document"):
             if token in filename.lower():
                 filename_type = token
                 break
 
-        # CLIP classification
-        try:
-            model_type = await self._clip_classify(image_bytes)
-        except Exception as e:
-            print(f"[Coordinator] CLIP unavailable: {e}. Using filename hint.")
-            model_type = filename_type or "photo"
+        categories = "\n".join(f"- {k}: {v}" for k, v in self.TYPES.items())
+        result = await json_call(
+            f"Classify this image into exactly one category:\n{categories}\n\n"
+            "Respond with the category key, your confidence, and a one-sentence reason.",
+            self.SCHEMA,
+            image_b64=image_b64,
+            max_tokens=256,
+        )
 
-        final_type = model_type or filename_type or "photo"
-        confidence = "high" if filename_type == model_type else "medium" if model_type else "low"
+        model_type = result.get("type") if result.get("type") in self.TYPES else (filename_type or "photo")
+        confidence = result.get("confidence") if result.get("confidence") in ("high", "medium", "low") else "low"
+        if filename_type and filename_type == model_type and confidence == "medium":
+            confidence = "high"
 
         return {
-            "type": final_type,
+            "type": model_type,
             "confidence": confidence,
-            "signals": {"filename_hint": filename_type, "clip_prediction": model_type},
-            "tool_chain": self._get_tool_chain(final_type),
+            "reason": result.get("reason", ""),
+            "model": model_name(),
+            "signals": {"filename_hint": filename_type, "model_prediction": result.get("type")},
+            "tool_chain": self._get_tool_chain(model_type),
         }
-
-    async def _clip_classify(self, image_bytes: bytes) -> str:
-        import httpx
-
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.post(
-                self.CLIP_URL,
-                content=image_bytes,
-                headers={"Content-Type": "application/octet-stream"},
-            )
-
-            if resp.status_code == 503:
-                # Model cold-starting — wait and retry once
-                await asyncio.sleep(10)
-                resp = await client.post(
-                    self.CLIP_URL,
-                    content=image_bytes,
-                    headers={"Content-Type": "application/octet-stream"},
-                )
-
-            if resp.status_code == 200:
-                results = resp.json()
-                if isinstance(results, list) and results:
-                    top_label = results[0].get("label", "")
-                    return self.CLIP_LABELS.get(top_label, "photo")
-
-        return "photo"
 
     def _get_tool_chain(self, image_type: str) -> list[str]:
         """
         Return the ordered tool sequence for this image type.
         This makes the routing decision explicit and inspectable.
         """
-        base = ["image_classifier", "ocr_extractor", "visual_qa", "llm_reasoner", "json_formatter"]
-
-        # For pure photos, OCR is low-value — mark as lower priority
-        # (VisionAgent still runs it but weights results accordingly)
+        # Pure photos rarely contain meaningful text, so OCR is skipped
         if image_type == "photo":
-            return ["image_classifier", "image_captioner", "visual_qa", "llm_reasoner", "json_formatter"]
+            return ["image_classifier", "visual_qa", "llm_reasoner", "json_formatter"]
 
-        return base
-
-    def get_extraction_config(self, image_type: str) -> dict:
-        """
-        Per-type configuration passed to VisionAgent and ReasoningAgent.
-        Tells each tool what to focus on for this document type.
-        """
-        configs = {
-            "receipt": {
-                "priority_fields": ["merchant_name", "total_amount", "date", "tax_amount", "subtotal"],
-                "validation_rules": ["total_consistency", "date_format"],
-                "ocr_weight": 0.7,   # OCR is primary for receipts
-                "vqa_weight": 0.3,
-            },
-            "invoice": {
-                "priority_fields": ["vendor_name", "invoice_number", "total_amount", "due_date"],
-                "validation_rules": ["invoice_number_present", "tax_calculation"],
-                "ocr_weight": 0.6,
-                "vqa_weight": 0.4,
-            },
-            "product": {
-                "priority_fields": ["brand", "product_name", "price", "key_features"],
-                "validation_rules": ["price_format"],
-                "ocr_weight": 0.3,
-                "vqa_weight": 0.7,   # VQA is primary for products
-            },
-            "document": {
-                "priority_fields": ["title", "date", "issuing_organization", "document_type"],
-                "validation_rules": ["date_format"],
-                "ocr_weight": 0.6,
-                "vqa_weight": 0.4,
-            },
-            "photo": {
-                "priority_fields": ["main_subject", "setting", "objects"],
-                "validation_rules": [],
-                "ocr_weight": 0.1,
-                "vqa_weight": 0.9,
-            },
-        }
-        return configs.get(image_type, configs["photo"])
+        return ["image_classifier", "ocr_extractor", "visual_qa", "llm_reasoner", "json_formatter"]
